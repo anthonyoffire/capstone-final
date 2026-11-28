@@ -1,10 +1,25 @@
 import argparse
 import csv
+import json
 import math
 import os
 import random
 from pathlib import Path
+
 import matplotlib.pyplot as plt
+
+if __package__:
+    from .face_crop import (
+        FACE_DATA_CSV_FIELDS,
+        load_or_create_face_data,
+        print_feature_detection_summary,
+    )
+else:
+    from face_crop import (
+        FACE_DATA_CSV_FIELDS,
+        load_or_create_face_data,
+        print_feature_detection_summary,
+    )
 
 #----------------------------------------------------------------
 # Use dist type "cn" for train and val, "all" for test
@@ -17,6 +32,7 @@ INPUT_DIR = Path("../images/ser8020_bin/test")
 OUTPUT_DIR = Path("./synthetic_csv")
 DISTRIBUTION_GRAPH_DIR = OUTPUT_DIR / "distribution_graphs"
 MAKE_GRAPH = True
+STRETCH_FACE = False
 
 DISTRIBUTION_TYPE = "all"
 AGE_CUTOFF = 12
@@ -34,6 +50,7 @@ CSV_FIELDS = (
     "file_path",
     "age",
     "binary_label", # Only written if 'cn', not 'all'
+    *FACE_DATA_CSV_FIELDS,
 )
 
 CENTERED_NORMAL_BELOW_AMPLITUDE = 0.064238128651353
@@ -204,7 +221,10 @@ def write_distribution_csv(
 ) -> int:
     count = 0
     with output_path.open("w", newline="", encoding="utf-8") as csv_file:
-        fieldnames = CSV_FIELDS[:2] if DISTRIBUTION_TYPE == "all" else CSV_FIELDS
+        fieldnames = ["file_path", "age"]
+        if DISTRIBUTION_TYPE != "all":
+            fieldnames.append("binary_label")
+        fieldnames.extend(FACE_DATA_CSV_FIELDS)
         writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
         writer.writeheader()
         for row in rows:
@@ -284,10 +304,25 @@ def build_binary_csv() -> Path:
         else _allocate_centered_normal(ages, total_counts)
     )
 
-    row_count = write_distribution_csv(
-        output_path,
-        _iter_csv_rows(files_by_age, bucket_sizes),
+    rows = list(_iter_csv_rows(files_by_age, bucket_sizes))
+    face_data = load_or_create_face_data(
+        (Path(row["file_path"]) for row in rows),
+        output_path.with_name(f"{output_path.stem}.face_boxes.json"),
+        stretch_face=STRETCH_FACE,
+        allow_no_face=True,
     )
+    for row in rows:
+        image_path = Path(row["file_path"]).expanduser().resolve()
+        record = face_data[str(image_path)]
+        row["face_status"] = record["status"]
+        row["face_bbox"] = json.dumps(record["bbox"], separators=(",", ":"))
+        row["face_feature_boxes"] = json.dumps(
+            record["feature_boxes"],
+            separators=(",", ":"),
+        )
+        row["face_detection_stretch"] = str(STRETCH_FACE).lower()
+    print_feature_detection_summary(output_path.stem, face_data)
+    row_count = write_distribution_csv(output_path, rows)
     if MAKE_GRAPH:
         save_distribution_graph(output_path, ages, bucket_sizes)
     print(
@@ -298,10 +333,13 @@ def build_binary_csv() -> Path:
 
 def main() -> None:
     global AGE_CUTOFF, DISTRIBUTION_GRAPH_DIR, DISTRIBUTION_TYPE
-    global INPUT_DIR, MAKE_GRAPH, OUTPUT_DIR
+    global INPUT_DIR, MAKE_GRAPH, OUTPUT_DIR, STRETCH_FACE
 
     parser = argparse.ArgumentParser(
-        description="Build a binary-classification CSV from age-organized image folders."
+        description=(
+            "Build a binary-classification CSV with precomputed YuNet face "
+            "and feature data."
+        )
     )
     parser.add_argument(
         "-i",
@@ -339,6 +377,11 @@ def main() -> None:
         default=MAKE_GRAPH,
         help="Do not save an age-distribution graph.",
     )
+    parser.add_argument(
+        "--stretch-face",
+        action="store_true",
+        help="Precompute face data using the stretched 320x320 detection mode.",
+    )
     args = parser.parse_args()
 
     AGE_CUTOFF = args.age_cutoff
@@ -346,6 +389,7 @@ def main() -> None:
     INPUT_DIR = args.input_dir
     MAKE_GRAPH = args.make_graph
     OUTPUT_DIR = args.output_dir
+    STRETCH_FACE = args.stretch_face
     DISTRIBUTION_GRAPH_DIR = OUTPUT_DIR / "distribution_graphs"
     build_binary_csv()
 

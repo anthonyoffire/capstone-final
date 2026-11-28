@@ -21,9 +21,16 @@ from model import build_model
 from image_shuffler import PIL_Shuffler, validate_grid_size
 from batch_transforms import BatchImageTransforms
 from binary_age_dataset import BinaryAgeDataset
+from face_crop import (
+    FACIAL_FEATURE_CHOICES,
+    FACIAL_FEATURES,
+    normalize_facial_features,
+    print_feature_detection_summary,
+)
 
 IMAGE_SIZE = 128
 GRID_SIZE = 1 # grid size x: x by x grid
+FACE_CROP_MARGIN = 0.10
 INCREMENT_SHUFFLE_SEED = True
 MODELS = [f"efficientnet_b{index}" for index in range(8)] + [
     "resnet50",
@@ -34,7 +41,7 @@ MODEL_NAME = MODELS[0]
 BATCH_SIZE = 32
 NUM_EPOCHS = 20
 MIN_EPOCHS = 1
-PATIENCE = 4
+PATIENCE = 5
 MIN_DELTA = 0.0001
 NUM_WORKERS = 4
 PIN_MEMORY = True
@@ -90,7 +97,18 @@ def get_gpu_input_transforms():
 def main(
     training_csv: Path,
     validation_csv: Path,
+    face_crop: bool = False,
+    face_margin: float = FACE_CROP_MARGIN,
+    stretch_face: bool = False,
+    exclude_features: tuple[str, ...] = (),
 ):
+    if not 0.0 <= face_margin <= 0.5:
+        raise ValueError("Face margin must be between 0 and 0.5.")
+    exclude_features = normalize_facial_features(exclude_features)
+    if stretch_face and not (face_crop or exclude_features):
+        raise ValueError(
+            "--stretch-face requires --face-crop or --exclude-features."
+        )
     training_csv = CSV_BASE_DIR / training_csv
     validation_csv = CSV_BASE_DIR / validation_csv
     seed = 42
@@ -103,7 +121,7 @@ def main(
     device = torch.device("cuda:0" if (torch.cuda.is_available() and num_gpus > 0) else "cpu")
 
     batch_transforms = None
-    if device.type == "cuda":
+    if device.type == "cuda" or exclude_features:
         train_transform = get_gpu_input_transforms()
         val_transform = get_gpu_input_transforms()
         batch_transforms = BatchImageTransforms(
@@ -113,13 +131,47 @@ def main(
             std=(0.229, 0.224, 0.225),
             increment_seed=INCREMENT_SHUFFLE_SEED,
         )
-        print("Image shuffling and augmentation will run on CUDA.")
+        if device.type == "cuda":
+            print("Image shuffling and augmentation will run on CUDA.")
+        else:
+            print("Feature-protected shuffling and augmentation will run on CPU.")
     else:
         train_transform = get_training_transforms()
         val_transform = get_validation_transforms()
 
-    train_dataset = BinaryAgeDataset(training_csv, transform=train_transform)
-    validation_dataset = BinaryAgeDataset(validation_csv, transform=val_transform)
+    face_crop_margin = face_margin if face_crop else None
+    if face_crop:
+        if stretch_face:
+            print("YuNet face processing enabled with fork-style 320x320 stretching.")
+        else:
+            print(
+                f"YuNet face cropping enabled with "
+                f"{face_margin:.0%} margin on each side."
+            )
+    if exclude_features:
+        print(
+            "Shuffle-protected features: "
+            + ", ".join(exclude_features)
+            + "."
+        )
+    train_dataset = BinaryAgeDataset(
+        training_csv,
+        transform=train_transform,
+        face_crop_margin=face_crop_margin,
+        stretch_face=stretch_face,
+        excluded_features=exclude_features,
+        image_size=IMAGE_SIZE,
+        collect_feature_stats=True,
+    )
+    validation_dataset = BinaryAgeDataset(
+        validation_csv,
+        transform=val_transform,
+        face_crop_margin=face_crop_margin,
+        stretch_face=stretch_face,
+        excluded_features=exclude_features,
+        image_size=IMAGE_SIZE,
+        collect_feature_stats=True,
+    )
 
     if len(train_dataset) == 0:
         raise ValueError("No training images were found.")
@@ -147,7 +199,20 @@ def main(
 
     train_source_name = Path(training_csv).stem
     short_name = M_SHORT_NAMES[MODEL_NAME]
-    ckpt_path = CHECKPOINT_DIR / f"{short_name}_{train_source_name}_g{GRID_SIZE}.pt"
+    face_suffix = ""
+    if stretch_face:
+        face_suffix = "_stretchface"
+    elif face_crop:
+        face_suffix = f"_face{face_margin * 100:g}pct"
+    exclude_suffix = (
+        "_exclude" + "-".join(exclude_features)
+        if exclude_features
+        else ""
+    )
+    ckpt_path = CHECKPOINT_DIR / (
+        f"{short_name}_{train_source_name}_g{GRID_SIZE}"
+        f"{face_suffix}{exclude_suffix}.pt"
+    )
     ckpt_path.parent.mkdir(parents=True, exist_ok=True)
 
     best_val_loss = float("inf")
@@ -161,10 +226,19 @@ def main(
             desc=f"Epoch {epoch + 1}/{NUM_EPOCHS} train",
             unit="img",
         ) as pbar:
-            for inputs, labels in train_loader:
+            for batch in train_loader:
+                if exclude_features:
+                    inputs, labels, protected_pixel_masks = batch
+                else:
+                    inputs, labels = batch
+                    protected_pixel_masks = None
                 inputs = inputs.to(device, non_blocking=True)
                 if batch_transforms is not None:
-                    inputs = batch_transforms(inputs, augment=True)
+                    inputs = batch_transforms(
+                        inputs,
+                        augment=True,
+                        protected_pixel_masks=protected_pixel_masks,
+                    )
                 labels = labels.to(device=device, dtype=torch.float32)
                 optimizer.zero_grad()
                 output = classifier(inputs).view(-1)
@@ -189,10 +263,18 @@ def main(
             unit="img",
         ) as pbar:
             with torch.no_grad():
-                for inputs, labels in val_loader:
+                for batch in val_loader:
+                    if exclude_features:
+                        inputs, labels, protected_pixel_masks = batch
+                    else:
+                        inputs, labels = batch
+                        protected_pixel_masks = None
                     inputs = inputs.to(device, non_blocking=True)
                     if batch_transforms is not None:
-                        inputs = batch_transforms(inputs)
+                        inputs = batch_transforms(
+                            inputs,
+                            protected_pixel_masks=protected_pixel_masks,
+                        )
                     labels = labels.to(device=device, dtype=torch.float32)
                     output = classifier(inputs).view(-1)
                     err = criterion(output, labels)
@@ -215,6 +297,9 @@ def main(
                     "optimizer_state_dict": optimizer.state_dict(),
                     "image_size": IMAGE_SIZE,
                     "num_channels": num_channels,
+                    "face_crop_margin": face_crop_margin,
+                    "stretch_face": stretch_face,
+                    "shuffle_excluded_features": list(exclude_features),
                 },
                 ckpt_path,
             )
@@ -234,6 +319,15 @@ def main(
             ):
                 print(f"Early stopping after epoch {epoch + 1}.")
                 break
+
+    print_feature_detection_summary(
+        "Training",
+        train_dataset.face_detection_data,
+    )
+    print_feature_detection_summary(
+        "Validation",
+        validation_dataset.face_detection_data,
+    )
 
 
 if __name__ == '__main__':
@@ -278,7 +372,43 @@ if __name__ == '__main__':
         default=INCREMENT_SHUFFLE_SEED,
         help="Use a different shuffle seed for each image (default: enabled).",
     )
+    parser.add_argument(
+        "--face-crop",
+        action="store_true",
+        help="Enable YuNet face preprocessing; by default crop the largest detected face.",
+    )
+    parser.add_argument(
+        "--face-margin",
+        type=float,
+        default=FACE_CROP_MARGIN,
+        help="Margin added on each side of the face box (0..0.5; default: 0.10).",
+    )
+    parser.add_argument(
+        "--stretch-face",
+        action="store_true",
+        help=(
+            "Use the fork-style 320x320 stretched full image and first YuNet "
+            "detection instead of the native-size largest-face crop."
+        ),
+    )
+    parser.add_argument(
+        "--exclude-features",
+        nargs="+",
+        choices=FACIAL_FEATURE_CHOICES,
+        default=(),
+        metavar="FEATURE",
+        help=(
+            "Keep tiles overlapping these facial features fixed during "
+            "shuffling. Choose any combination of: "
+            + ", ".join(FACIAL_FEATURES)
+            + ". Codes: re=right_eye, n=nose, m=mouth, f=forehead, c=cheek."
+        ),
+    )
     args = parser.parse_args()
+    if not 0.0 <= args.face_margin <= 0.5:
+        parser.error("--face-margin must be between 0 and 0.5.")
+    if args.stretch_face and not (args.face_crop or args.exclude_features):
+        parser.error("--stretch-face requires --face-crop or --exclude-features.")
     GRID_SIZE = args.grid_size
     CHECKPOINT_DIR = args.checkpoint_dir
     INCREMENT_SHUFFLE_SEED = args.increment_shuffle_seed
@@ -287,4 +417,8 @@ if __name__ == '__main__':
     main(
         training_csv=args.training_csv,
         validation_csv=args.validation_csv,
+        face_crop=args.face_crop,
+        face_margin=args.face_margin,
+        stretch_face=args.stretch_face,
+        exclude_features=tuple(args.exclude_features),
     )

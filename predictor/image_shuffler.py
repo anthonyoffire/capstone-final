@@ -1,15 +1,44 @@
+import argparse
 import random
 from typing import NoReturn, overload
 
 import cv2 as cv
 import numpy as np
-from PIL import Image
-import argparse
 import torch
+from PIL import Image
 from torch.utils.data import get_worker_info
 
 # Random seed for reproducibility
 SEED = 1337
+
+
+def _tile_permutation(
+    tile_count: int,
+    seed: int | None,
+    protected_tiles=None,
+) -> list[int]:
+    permutation = list(range(tile_count))
+    rng = random if seed is None else random.Random(seed)
+    if protected_tiles is None:
+        rng.shuffle(permutation)
+        return permutation
+
+    if isinstance(protected_tiles, torch.Tensor):
+        protected = protected_tiles.detach().to(device="cpu", dtype=torch.bool).flatten().tolist()
+    else:
+        protected = np.asarray(protected_tiles, dtype=np.bool_).reshape(-1).tolist()
+    if len(protected) != tile_count:
+        raise ValueError(
+            f"Expected {tile_count} protected-tile flags, got {len(protected)}."
+        )
+
+    movable = [index for index, is_protected in enumerate(protected) if not is_protected]
+    sources = movable.copy()
+    rng.shuffle(sources)
+    for destination, source in zip(movable, sources):
+        permutation[destination] = source
+    return permutation
+
 
 #----------------------------------------------------------------------
 # Shuffler: Modified from image-shuffler package by Gabriel Stork
@@ -56,6 +85,7 @@ class Shuffler:
         self,
         grid_size: int,
         seed: int | None = None,
+        protected_tiles=None,
     ) -> Image.Image | None:
         if not isinstance(grid_size, int) or grid_size <= 0:
             raise ValueError("grid_size must be a positive integer")
@@ -66,8 +96,16 @@ class Shuffler:
         tile_height = self.y // grid_size
         self._split(grid_size, tile_width, tile_height)
 
-        rng = random if seed is None else random.Random(seed)
-        rng.shuffle(self._pieces)
+        if protected_tiles is None:
+            rng = random if seed is None else random.Random(seed)
+            rng.shuffle(self._pieces)
+        else:
+            permutation = _tile_permutation(
+                grid_size * grid_size,
+                seed,
+                protected_tiles,
+            )
+            self._pieces = [self._pieces[index] for index in permutation]
 
         self._generate_image(grid_size)
 
@@ -95,14 +133,23 @@ class PIL_Shuffler:
         ] = {}
 
     @overload
-    def __call__(self, img: Image.Image) -> Image.Image: ...
+    def __call__(
+        self,
+        img: Image.Image,
+        protected_tiles=None,
+    ) -> Image.Image: ...
 
     @overload
-    def __call__(self, img: torch.Tensor) -> torch.Tensor | None: ...
+    def __call__(
+        self,
+        img: torch.Tensor,
+        protected_tiles=None,
+    ) -> torch.Tensor | None: ...
 
     def __call__(
         self,
         img: Image.Image | torch.Tensor,
+        protected_tiles=None,
     ) -> Image.Image | torch.Tensor | None:
         if isinstance(img, Image.Image):
             if img.height % self.grid_size or img.width % self.grid_size:
@@ -114,17 +161,25 @@ class PIL_Shuffler:
             )
             if self.grid_size == 1:
                 return img
-            shuffled = Shuffler(img).shuffle(self.grid_size, seed=seed)
+            shuffled = Shuffler(img).shuffle(
+                self.grid_size,
+                seed=seed,
+                protected_tiles=protected_tiles,
+            )
             if shuffled is None:
                 self._report_invalid_size(img.height, img.width)
             return shuffled
 
         if isinstance(img, torch.Tensor):
-            return self._shuffle_tensor(img)
+            return self._shuffle_tensor(img, protected_tiles)
 
         raise TypeError("Expected a PIL image or torch tensor")
 
-    def _shuffle_tensor(self, images: torch.Tensor) -> torch.Tensor | None:
+    def _shuffle_tensor(
+        self,
+        images: torch.Tensor,
+        protected_tiles=None,
+    ) -> torch.Tensor | None:
         single_image = images.ndim == 3
         if single_image:
             images = images.unsqueeze(0)
@@ -134,10 +189,70 @@ class PIL_Shuffler:
         batch, channels, height, width = images.shape
         if height % self.grid_size or width % self.grid_size:
             return None
+        if self.grid_size == 1 or batch == 0:
+            return images.squeeze(0) if single_image else images
+
+        if protected_tiles is not None:
+            tile_count = self.grid_size * self.grid_size
+            protected_masks = torch.as_tensor(
+                protected_tiles,
+                dtype=torch.bool,
+                device=images.device,
+            )
+            if protected_masks.ndim == 1:
+                if protected_masks.numel() != tile_count:
+                    raise ValueError(
+                        f"Expected {tile_count} protected-tile flags, "
+                        f"got {protected_masks.numel()}."
+                    )
+                protected_masks = protected_masks.unsqueeze(0).expand(batch, -1)
+            elif protected_masks.ndim == 2:
+                if protected_masks.shape[1] != tile_count:
+                    raise ValueError(
+                        f"Expected {tile_count} protected-tile flags per image, "
+                        f"got {protected_masks.shape[1]}."
+                    )
+                if protected_masks.shape[0] == 1 and batch > 1:
+                    protected_masks = protected_masks.expand(batch, -1)
+                elif protected_masks.shape[0] != batch:
+                    raise ValueError(
+                        f"Expected protected-tile masks for {batch} images, "
+                        f"got {protected_masks.shape[0]}."
+                    )
+            else:
+                raise ValueError("Protected-tile masks must have 1 or 2 dimensions.")
+
+            seeds = (
+                self._next_seeds(batch)
+                if self.increment_seed
+                else [self.seed] * batch
+            )
+            if images.device.type == "cpu":
+                pixel_indices = self._get_tensor_pixel_indices_for_seeds(
+                    height,
+                    width,
+                    seeds,
+                    images.device,
+                    protected_masks,
+                )
+            else:
+                pixel_indices = self._get_tensor_pixel_indices_for_protected_tiles(
+                    height,
+                    width,
+                    seeds,
+                    images.device,
+                    protected_masks,
+                )
+            shuffled = torch.gather(
+                images.flatten(2),
+                2,
+                pixel_indices[:, None, :].expand(-1, channels, -1),
+            )
+            shuffled = shuffled.reshape(batch, channels, height, width)
+            return shuffled.squeeze(0) if single_image else shuffled
+
         if self.increment_seed:
             seeds = self._next_seeds(batch)
-            if self.grid_size == 1 or batch == 0:
-                return images.squeeze(0) if single_image else images
             pixel_indices = self._get_tensor_pixel_indices_for_seeds(
                 height, width, seeds, images.device
             )
@@ -148,9 +263,6 @@ class PIL_Shuffler:
             )
             shuffled = shuffled.reshape(batch, channels, height, width)
             return shuffled.squeeze(0) if single_image else shuffled
-
-        if self.grid_size == 1:
-            return images.squeeze(0) if single_image else images
 
         if height == self.grid_size and width == self.grid_size:
             shuffled = images.flatten(2).index_select(
@@ -186,14 +298,23 @@ class PIL_Shuffler:
         width: int,
         seeds: list[int],
         device: torch.device,
+        protected_tiles: torch.Tensor | None = None,
     ) -> torch.Tensor:
         grid_size = self.grid_size
         tile_height = height // grid_size
         tile_width = width // grid_size
         tile_count = grid_size * grid_size
         permutations = np.empty((len(seeds), tile_count), dtype=np.int64)
+        protected_rows = (
+            protected_tiles.tolist()
+            if protected_tiles is not None
+            else [None] * len(seeds)
+        )
         for index, seed in enumerate(seeds):
-            permutations[index] = self._make_tile_permutation(seed)
+            permutations[index] = self._make_tile_permutation(
+                seed,
+                protected_rows[index],
+            )
 
         y, x = np.indices((height, width))
         destination_tiles = (
@@ -210,6 +331,69 @@ class PIL_Shuffler:
         )
         indices = source_y * width + source_x
         return torch.tensor(indices, dtype=torch.long, device=device)
+
+    def _get_tensor_pixel_indices_for_protected_tiles(
+        self,
+        height: int,
+        width: int,
+        seeds: list[int],
+        device: torch.device,
+        protected_tiles: torch.Tensor,
+    ) -> torch.Tensor:
+        grid_size = self.grid_size
+        tile_height = height // grid_size
+        tile_width = width // grid_size
+        tile_count = grid_size * grid_size
+        random_keys = []
+        for seed in seeds:
+            generator = torch.Generator(device=device).manual_seed(seed)
+            random_keys.append(
+                torch.rand(
+                    tile_count,
+                    device=device,
+                    generator=generator,
+                )
+            )
+        random_keys = torch.stack(random_keys)
+        protected_tiles = protected_tiles.to(device=device)
+        ordered_sources = torch.argsort(
+            random_keys.masked_fill(protected_tiles, 2.0),
+            dim=1,
+        )
+        eligible_ranks = (~protected_tiles).long().cumsum(dim=1) - 1
+        source_tiles = torch.gather(
+            ordered_sources,
+            1,
+            eligible_ranks.clamp_min(0),
+        )
+        tile_indices = torch.arange(tile_count, device=device).expand(
+            len(seeds),
+            -1,
+        )
+        permutations = torch.where(
+            protected_tiles,
+            tile_indices,
+            source_tiles,
+        )
+
+        y, x = torch.meshgrid(
+            torch.arange(height, device=device),
+            torch.arange(width, device=device),
+            indexing="ij",
+        )
+        destination_tiles = (
+            (y // tile_height) * grid_size + (x // tile_width)
+        ).reshape(-1)
+        source_tiles = permutations[:, destination_tiles]
+        source_y = (
+            (source_tiles // grid_size) * tile_height
+            + (y % tile_height).reshape(1, -1)
+        )
+        source_x = (
+            (source_tiles % grid_size) * tile_width
+            + (x % tile_width).reshape(1, -1)
+        )
+        return source_y * width + source_x
 
     def _make_tensor_pixel_indices(
         self,
@@ -233,10 +417,16 @@ class PIL_Shuffler:
         )
         return (source_y * width + source_x).reshape(-1)
 
-    def _make_tile_permutation(self, seed: int) -> list[int]:
-        permutation = list(range(self.grid_size * self.grid_size))
-        random.Random(seed).shuffle(permutation)
-        return permutation
+    def _make_tile_permutation(
+        self,
+        seed: int,
+        protected_tiles=None,
+    ) -> list[int]:
+        return _tile_permutation(
+            self.grid_size * self.grid_size,
+            seed,
+            protected_tiles,
+        )
 
     def _next_seeds(self, count: int) -> list[int]:
         worker_info = get_worker_info()

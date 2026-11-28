@@ -20,6 +20,11 @@ from dataset import AgeDataset
 from model import build_model
 from image_shuffler import PIL_Shuffler, validate_grid_size
 from batch_transforms import BatchImageTransforms
+from face_crop import (
+    FACIAL_FEATURE_CHOICES,
+    normalize_facial_features,
+    print_feature_detection_summary,
+)
 from confusion_matrix import print_ascii_confusion_matrix, save_confusion_matrix
 from evaluation_metrics import wilson_confidence_interval
 
@@ -161,7 +166,9 @@ def eval(
     save_outputs=True,
     markdown_report_path=None,
     run_label: str | None = None,
+    excluded_features: tuple[str, ...] = (),
 ):
+    excluded_features = normalize_facial_features(excluded_features)
     if probability_thresholds is None:
         probability_thresholds = [PROBABILITY_THRESHOLD]
     probability_thresholds = tuple(probability_thresholds)
@@ -169,17 +176,23 @@ def eval(
         os.makedirs(output_dir, exist_ok=True)
 
     # Prepare the data and model.
-    use_cuda_transforms = DEVICE == "cuda"
-    trans = get_gpu_input_transforms() if use_cuda_transforms else get_transforms()
+    use_batch_transforms = DEVICE == "cuda" or bool(excluded_features)
+    trans = get_gpu_input_transforms() if use_batch_transforms else get_transforms()
     batch_transforms = None
-    if use_cuda_transforms:
+    if use_batch_transforms:
         batch_transforms = BatchImageTransforms(
             grid_size=GRID_SIZE,
             device=DEVICE,
             mean=(0.485, 0.456, 0.406),
             std=(0.229, 0.224, 0.225),
         )
-    evaluation_dataset = AgeDataset(csv_path, transform=trans)
+    evaluation_dataset = AgeDataset(
+        csv_path,
+        transform=trans,
+        excluded_features=excluded_features,
+        image_size=IMAGE_SIZE,
+        collect_feature_stats=True,
+    )
 
     loader = DataLoader(
         evaluation_dataset,
@@ -196,10 +209,18 @@ def eval(
 
     # Run inference.
     with torch.no_grad():
-        for images, ages, _ in tqdm(loader, desc="evaluating"):
+        for batch in tqdm(loader, desc="evaluating"):
+            if excluded_features:
+                images, ages, _, protected_pixel_masks = batch
+            else:
+                images, ages, _ = batch
+                protected_pixel_masks = None
             images = images.to(DEVICE, non_blocking=True)
             if batch_transforms is not None:
-                images = batch_transforms(images)
+                images = batch_transforms(
+                    images,
+                    protected_pixel_masks=protected_pixel_masks,
+                )
             ages = ages.to(DEVICE, non_blocking=True).unsqueeze(1)
             preds = model(images).cpu().numpy().flatten().tolist()
             act = (ages * AGE_RANGE + MIN_AGE).cpu().numpy().flatten()
@@ -321,6 +342,11 @@ def eval(
         )
         print(f"Saved threshold tuning report: {report_path}")
 
+    print_feature_detection_summary(
+        "Test" if markdown_report_path is None else "Validation",
+        evaluation_dataset.face_detection_data,
+    )
+
 # ---------------------------------------------------------------------------
 # Command-line entry point
 # ---------------------------------------------------------------------------
@@ -358,6 +384,17 @@ if __name__ == '__main__':
         type=Path,
         default=OUTPUT_DIR,
         help="Base directory for evaluation outputs.",
+    )
+    parser.add_argument(
+        "--exclude-features",
+        nargs="+",
+        choices=FACIAL_FEATURE_CHOICES,
+        default=(),
+        metavar="FEATURE",
+        help=(
+            "Keep tiles overlapping these facial features fixed during "
+            "shuffling. Codes: re=right_eye, n=nose, m=mouth, f=forehead, c=cheek."
+        ),
     )
     csv_group = parser.add_mutually_exclusive_group(required=True)
     csv_group.add_argument(
@@ -408,4 +445,5 @@ if __name__ == '__main__':
         save_outputs=not threshold_tuning,
         markdown_report_path=markdown_report_path,
         run_label=run_label,
+        excluded_features=tuple(args.exclude_features),
     )
