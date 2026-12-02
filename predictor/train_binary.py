@@ -101,10 +101,16 @@ def main(
     face_margin: float = FACE_CROP_MARGIN,
     stretch_face: bool = False,
     exclude_features: tuple[str, ...] = (),
+    second_pass_grid: int = 1,
 ):
     if not 0.0 <= face_margin <= 0.5:
         raise ValueError("Face margin must be between 0 and 0.5.")
     exclude_features = normalize_facial_features(exclude_features)
+    if second_pass_grid > 1 and not exclude_features:
+        raise ValueError(
+            "--second-pass-grid requires --exclude-features to select "
+            "which feature tiles to shuffle."
+        )
     if stretch_face and not (face_crop or exclude_features):
         raise ValueError(
             "--stretch-face requires --face-crop or --exclude-features."
@@ -130,6 +136,7 @@ def main(
             mean=(0.485, 0.456, 0.406),
             std=(0.229, 0.224, 0.225),
             increment_seed=INCREMENT_SHUFFLE_SEED,
+            second_pass_grid_size=second_pass_grid,
         )
         if device.type == "cuda":
             print("Image shuffling and augmentation will run on CUDA.")
@@ -154,6 +161,8 @@ def main(
             + ", ".join(exclude_features)
             + "."
         )
+    if second_pass_grid > 1:
+        print(f"Feature-only second shuffle pass enabled at g{second_pass_grid}.")
     train_dataset = BinaryAgeDataset(
         training_csv,
         transform=train_transform,
@@ -209,9 +218,12 @@ def main(
         if exclude_features
         else ""
     )
+    second_pass_suffix = (
+        f"_p2g{second_pass_grid}" if second_pass_grid > 1 else ""
+    )
     ckpt_path = CHECKPOINT_DIR / (
         f"{short_name}_{train_source_name}_g{GRID_SIZE}"
-        f"{face_suffix}{exclude_suffix}.pt"
+        f"{second_pass_suffix}{face_suffix}{exclude_suffix}.pt"
     )
     ckpt_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -300,6 +312,7 @@ def main(
                     "face_crop_margin": face_crop_margin,
                     "stretch_face": stretch_face,
                     "shuffle_excluded_features": list(exclude_features),
+                    "second_pass_grid_size": second_pass_grid,
                 },
                 ckpt_path,
             )
@@ -339,6 +352,16 @@ if __name__ == '__main__':
         type=validate_grid_size,
         default=GRID_SIZE,
         help="Grid size (e.g., 4 creates a 4x4 grid). Must be a power of 2 <= 128, > 0"
+    )
+    parser.add_argument(
+        "--second-pass-grid",
+        type=validate_grid_size,
+        default=1,
+        help=(
+            "Optional grid size for a second pass that shuffles feature-overlapping "
+            "tiles only (default: 1, disables the second pass). Requires "
+            "--exclude-features."
+        ),
     )
     parser.add_argument(
         "-t",
@@ -398,8 +421,9 @@ if __name__ == '__main__':
         default=(),
         metavar="FEATURE",
         help=(
-            "Keep tiles overlapping these facial features fixed during "
-            "shuffling. Choose any combination of: "
+            "Keep tiles overlapping these facial features fixed in the first "
+            "pass; when --second-pass-grid is enabled, shuffle those tiles in "
+            "the second pass. Choose any combination of: "
             + ", ".join(FACIAL_FEATURES)
             + ". Codes: re=right_eye, n=nose, m=mouth, f=forehead, c=cheek."
         ),
@@ -409,6 +433,8 @@ if __name__ == '__main__':
         parser.error("--face-margin must be between 0 and 0.5.")
     if args.stretch_face and not (args.face_crop or args.exclude_features):
         parser.error("--stretch-face requires --face-crop or --exclude-features.")
+    if args.second_pass_grid > 1 and not args.exclude_features:
+        parser.error("--second-pass-grid requires --exclude-features.")
     GRID_SIZE = args.grid_size
     CHECKPOINT_DIR = args.checkpoint_dir
     INCREMENT_SHUFFLE_SEED = args.increment_shuffle_seed
@@ -421,4 +447,5 @@ if __name__ == '__main__':
         face_margin=args.face_margin,
         stretch_face=args.stretch_face,
         exclude_features=tuple(args.exclude_features),
+        second_pass_grid=args.second_pass_grid,
     )

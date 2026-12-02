@@ -18,17 +18,52 @@ class BatchImageTransforms:
         std: tuple[float, float, float],
         seed: int = SEED,
         increment_seed: bool = False,
+        second_pass_grid_size: int = 1,
     ):
+        if not isinstance(second_pass_grid_size, int) or second_pass_grid_size <= 0:
+            raise ValueError("second_pass_grid_size must be a positive integer.")
         self.grid_size = grid_size
+        self.second_pass_grid_size = second_pass_grid_size
         self.device = torch.device(device)
         self.shuffler = PIL_Shuffler(
             grid_size,
             seed=seed,
             increment_seed=increment_seed,
         )
+        self.second_pass_shuffler = (
+            PIL_Shuffler(
+                second_pass_grid_size,
+                seed=seed + 1,
+                increment_seed=increment_seed,
+            )
+            if second_pass_grid_size > 1
+            else None
+        )
         self.generator = torch.Generator(device=self.device).manual_seed(seed)
         self.mean = torch.tensor(mean, device=self.device)[None, :, None, None]
         self.std = torch.tensor(std, device=self.device)[None, :, None, None]
+
+    @staticmethod
+    def _tile_overlap_mask(
+        pixel_mask: torch.Tensor,
+        grid_size: int,
+    ) -> torch.Tensor:
+        height, width = pixel_mask.shape[-2:]
+        if height % grid_size or width % grid_size:
+            raise ValueError(
+                f"Image dimensions must be divisible by grid size {grid_size}."
+            )
+        tile_height = height // grid_size
+        tile_width = width // grid_size
+        return (
+            F.max_pool2d(
+                pixel_mask,
+                kernel_size=(tile_height, tile_width),
+                stride=(tile_height, tile_width),
+            )
+            .flatten(1)
+            .bool()
+        )
 
     def _augment(
         self,
@@ -133,6 +168,10 @@ class BatchImageTransforms:
                 raise ValueError(
                     "Protected pixel masks must have shape (batch, 1, height, width)."
                 )
+        if self.second_pass_shuffler is not None and protected_pixel_masks is None:
+            raise ValueError(
+                "The second shuffle pass requires protected feature masks."
+            )
         if augment:
             images, protected_pixel_masks = self._augment(
                 images,
@@ -141,21 +180,9 @@ class BatchImageTransforms:
 
         protected_tiles = None
         if protected_pixel_masks is not None:
-            height, width = images.shape[-2:]
-            if height % self.grid_size or width % self.grid_size:
-                raise ValueError(
-                    "Image dimensions must be divisible by the shuffle grid size."
-                )
-            tile_height = height // self.grid_size
-            tile_width = width // self.grid_size
-            protected_tiles = (
-                F.max_pool2d(
-                    protected_pixel_masks,
-                    kernel_size=(tile_height, tile_width),
-                    stride=(tile_height, tile_width),
-                )
-                .flatten(1)
-                .bool()
+            protected_tiles = self._tile_overlap_mask(
+                protected_pixel_masks,
+                self.grid_size,
             )
 
         shuffled = self.shuffler(images, protected_tiles=protected_tiles)
@@ -167,5 +194,22 @@ class BatchImageTransforms:
             )
             print(f"Error: {message}")
             raise ValueError(message)
+        if self.second_pass_shuffler is not None:
+            if protected_pixel_masks is None:
+                raise ValueError(
+                    "The second shuffle pass requires protected feature masks."
+                )
+            feature_tiles = self._tile_overlap_mask(
+                protected_pixel_masks,
+                self.second_pass_grid_size,
+            )
+            shuffled = self.second_pass_shuffler(
+                shuffled,
+                protected_tiles=~feature_tiles,
+            )
+            if shuffled is None:
+                raise ValueError(
+                    "Image dimensions must be divisible by the second-pass grid size."
+                )
         images = shuffled
         return (images - self.mean) / self.std

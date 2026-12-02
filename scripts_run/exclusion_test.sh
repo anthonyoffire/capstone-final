@@ -10,9 +10,6 @@
 
 set -eo pipefail
 
-ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT_DIR"
-
 echo "Date        = $(date)"
 echo "Hostname    = $(hostname -s)"
 echo "Working Dir = $(pwd)"
@@ -20,7 +17,7 @@ echo "Job ID      = ${SLURM_JOB_ID:-local}"
 
 source ~/.bashrc
 mamba activate cap
-export PYTHONPATH="$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH=$PWD:$PYTHONPATH
 
 python -V
 python -c "import torch; print('PyTorch:', torch.__version__); print('CUDA:', torch.cuda.is_available())"

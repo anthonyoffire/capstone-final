@@ -167,8 +167,14 @@ def eval(
     markdown_report_path=None,
     run_label: str | None = None,
     excluded_features: tuple[str, ...] = (),
+    second_pass_grid: int = 1,
 ):
     excluded_features = normalize_facial_features(excluded_features)
+    if second_pass_grid > 1 and not excluded_features:
+        raise ValueError(
+            "--second-pass-grid requires --exclude-features to select "
+            "which feature tiles to shuffle."
+        )
     if probability_thresholds is None:
         probability_thresholds = [PROBABILITY_THRESHOLD]
     probability_thresholds = tuple(probability_thresholds)
@@ -185,6 +191,7 @@ def eval(
             device=DEVICE,
             mean=(0.485, 0.456, 0.406),
             std=(0.229, 0.224, 0.225),
+            second_pass_grid_size=second_pass_grid,
         )
     evaluation_dataset = AgeDataset(
         csv_path,
@@ -362,6 +369,16 @@ if __name__ == '__main__':
         help="Positive grid size; both image dimensions must be divisible by it.",
     )
     parser.add_argument(
+        "--second-pass-grid",
+        type=validate_grid_size,
+        default=1,
+        help=(
+            "Optional grid size for a second pass that shuffles feature-overlapping "
+            "tiles only (default: 1, disables the second pass). Requires "
+            "--exclude-features."
+        ),
+    )
+    parser.add_argument(
         "--age",
         type=int,
         required=True,
@@ -392,8 +409,9 @@ if __name__ == '__main__':
         default=(),
         metavar="FEATURE",
         help=(
-            "Keep tiles overlapping these facial features fixed during "
-            "shuffling. Codes: re=right_eye, n=nose, m=mouth, f=forehead, c=cheek."
+            "Keep tiles overlapping these facial features fixed in the first "
+            "pass; when --second-pass-grid is enabled, shuffle those tiles in "
+            "the second pass. Codes: re=right_eye, n=nose, m=mouth, f=forehead, c=cheek."
         ),
     )
     csv_group = parser.add_mutually_exclusive_group(required=True)
@@ -408,6 +426,8 @@ if __name__ == '__main__':
         help="Validation CSV; relative filenames resolve under CSV_BASE_DIR and tune the threshold.",
     )
     args = parser.parse_args()
+    if args.second_pass_grid > 1 and not args.exclude_features:
+        parser.error("--second-pass-grid requires --exclude-features.")
     evaluation_csv = _resolve_input_path(
         args.validation_csv or args.test_csv,
         CSV_BASE_DIR,
@@ -420,20 +440,34 @@ if __name__ == '__main__':
 
     GRID_SIZE = args.grid_size
     MODEL_NAME = args.model
-    run_label = f"checkpoint {model_path.stem}"
+    second_pass_suffix = (
+        f"_p2g{args.second_pass_grid}"
+        if args.second_pass_grid > 1
+        else ""
+    )
+    run_label = (
+        f"checkpoint {model_path.stem}"
+        + (
+            f" with feature-only second pass g{args.second_pass_grid}"
+            if args.second_pass_grid > 1
+            else ""
+        )
+    )
     print(f"\n=== Evaluating {run_label} ===")
     checkpoint_name = model_path.stem
     threshold_tuning = args.validation_csv is not None
     if threshold_tuning:
         probability_thresholds = VAL_TUNING_THRESHOLDS
         output_dir = args.output_dir / (
-            f"{checkpoint_name}_{evaluation_csv.stem}_age{args.age}_g{GRID_SIZE}_tuning"
+            f"{checkpoint_name}_{evaluation_csv.stem}_age{args.age}_g{GRID_SIZE}"
+            f"{second_pass_suffix}_tuning"
         )
         markdown_report_path = output_dir / "threshold_tuning_report.md"
     else:
         probability_thresholds = [PROBABILITY_THRESHOLD]
         output_dir = args.output_dir / (
             f"{checkpoint_name}_{evaluation_csv.stem}_age{args.age}_g{GRID_SIZE}"
+            f"{second_pass_suffix}"
         )
         markdown_report_path = None
     eval(
@@ -446,4 +480,5 @@ if __name__ == '__main__':
         markdown_report_path=markdown_report_path,
         run_label=run_label,
         excluded_features=tuple(args.exclude_features),
+        second_pass_grid=args.second_pass_grid,
     )
