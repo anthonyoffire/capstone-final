@@ -1,30 +1,17 @@
 #!/bin/bash
-#SBATCH -J b0-excl-facecrop
-#SBATCH -o b0-excl-facecrop-rerun-%A_%a.log
-#SBATCH -e b0-excl-facecrop-rerun-%A_%a.err
+#SBATCH -J b0-excl-facecrop-2
+#SBATCH -o b0-excl-facecrop-2.log%j
+#SBATCH -e b0-excl-facecrop-2.err%j
 #SBATCH -c 2
 #SBATCH -N 1
 #SBATCH --gres=gpu:L40:1
 #SBATCH -p gpu
 #SBATCH -t 04:00:00
-#SBATCH --array=0-1%1
 
 set -eo pipefail
 
-echo "Date        = $(date)"
-echo "Hostname    = $(hostname -s)"
-echo "Working Dir = $(pwd)"
-echo "Job ID      = ${SLURM_JOB_ID:-local}"
-echo "Array Task  = ${SLURM_ARRAY_TASK_ID:-unset}"
-
-source ~/.bashrc
-mamba activate cap
-export PYTHONPATH=$PWD:$PYTHONPATH
-
-python -V
-python -c "import torch; print('PyTorch:', torch.__version__); print('CUDA:', torch.cuda.is_available())"
-nvidia-smi
-
+CHUNK_INDEX=1
+CHUNK_SIZE=9
 MODEL=efficientnet_b0
 MODEL_SHORT_NAME=enb0
 AGE=18
@@ -36,7 +23,20 @@ CHECKPOINT_DIR=best_models_bin/static_shuffle_exclude_facecrop
 OUTPUT_DIR=eval_outputs_binary/static_shuffle_exclude_facecrop
 ALL_FEATURES=(right_eye nose mouth forehead cheek left_eye)
 
-# Both single-pass and two-pass runs use all six facial features.
+echo "Date        = $(date)"
+echo "Hostname    = $(hostname -s)"
+echo "Working Dir = $(pwd)"
+echo "Job ID      = ${SLURM_JOB_ID:-local}"
+echo "Models      = 10-18 of 18"
+
+source ~/.bashrc
+mamba activate cap
+export PYTHONPATH=$PWD:$PYTHONPATH
+
+python -V
+python -c "import torch; print('PyTorch:', torch.__version__); print('CUDA:', torch.cuda.is_available())"
+nvidia-smi
+
 for required_file in \
     predictor/train_binary.py \
     predictor/test_binary.py \
@@ -71,48 +71,25 @@ for grid in 16 32 64 128; do
     done
 done
 
-EXPECTED_RUN_COUNT=18
 RUN_COUNT=${#RUNS[@]}
-if ((RUN_COUNT != EXPECTED_RUN_COUNT)); then
-    echo "ERROR: Expected $EXPECTED_RUN_COUNT runs but configured $RUN_COUNT." >&2
+if ((RUN_COUNT != 18)); then
+    echo "ERROR: Expected 18 runs but configured $RUN_COUNT." >&2
     exit 1
 fi
 
-CHUNK_SIZE=9
-CHUNK_COUNT=$(((RUN_COUNT + CHUNK_SIZE - 1) / CHUNK_SIZE))
-if ((CHUNK_COUNT != 2)); then
-    echo "ERROR: Expected 2 array tasks but configured $CHUNK_COUNT." >&2
-    exit 1
-fi
-
-if [[ -z "${SLURM_ARRAY_TASK_ID:-}" ]] \
-    || ((SLURM_ARRAY_TASK_ID < 0 || SLURM_ARRAY_TASK_ID >= CHUNK_COUNT)); then
-    echo "ERROR: Submit this script as a Slurm array job (tasks 0-$((CHUNK_COUNT - 1)))." >&2
-    exit 1
-fi
-
-FIRST_RUN=$((SLURM_ARRAY_TASK_ID * CHUNK_SIZE))
+FIRST_RUN=$((CHUNK_INDEX * CHUNK_SIZE))
 LAST_RUN=$((FIRST_RUN + CHUNK_SIZE))
 if ((LAST_RUN > RUN_COUNT)); then
     LAST_RUN=$RUN_COUNT
 fi
 
-echo "Models in this job = $((LAST_RUN - FIRST_RUN))"
 for ((run_index = FIRST_RUN; run_index < LAST_RUN; run_index++)); do
     IFS='|' read -r run_type GRID_SIZE SECOND_PASS_GRID feature_list \
         <<< "${RUNS[$run_index]}"
-    FEATURES=()
-    if [[ -n "$feature_list" ]]; then
-        IFS=',' read -r -a FEATURES <<< "$feature_list"
-    fi
-
-    exclude_args=()
-    exclude_suffix=""
-    if ((${#FEATURES[@]} > 0)); then
-        exclude_args=(--exclude-features "${FEATURES[@]}")
-        joined_features=$(IFS=-; echo "${FEATURES[*]}")
-        exclude_suffix="_exclude${joined_features}"
-    fi
+    IFS=',' read -r -a FEATURES <<< "$feature_list"
+    exclude_args=(--exclude-features "${FEATURES[@]}")
+    joined_features=$(IFS=-; echo "${FEATURES[*]}")
+    exclude_suffix="_exclude${joined_features}"
 
     second_pass_args=()
     second_pass_suffix=""
@@ -126,7 +103,7 @@ for ((run_index = FIRST_RUN; run_index < LAST_RUN; run_index++)); do
     echo "[$((run_index + 1))/$RUN_COUNT] Run: $run_type"
     echo "Grid         = $GRID_SIZE"
     echo "Second pass  = $SECOND_PASS_GRID"
-    echo "Features     = ${FEATURES[*]:-none}"
+    echo "Features     = ${FEATURES[*]}"
     echo "Checkpoint   = $checkpoint"
 
     python predictor/train_binary.py \
@@ -157,5 +134,4 @@ for ((run_index = FIRST_RUN; run_index < LAST_RUN; run_index++)); do
         "${exclude_args[@]}"
 done
 
-echo
-echo "Completed runs $((FIRST_RUN + 1))-$LAST_RUN of $RUN_COUNT."
+echo "Completed runs 10-$LAST_RUN of $RUN_COUNT."
