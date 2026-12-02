@@ -6,7 +6,7 @@
 #SBATCH -N 1
 #SBATCH --gres=gpu:L40:1
 #SBATCH -p gpu
-#SBATCH -t 10:00:00
+#SBATCH -t 03:30:00
 
 set -eo pipefail
 

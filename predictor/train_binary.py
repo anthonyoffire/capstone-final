@@ -39,7 +39,7 @@ MODELS = [f"efficientnet_b{index}" for index in range(8)] + [
 ]
 MODEL_NAME = MODELS[0]
 BATCH_SIZE = 32
-NUM_EPOCHS = 20
+NUM_EPOCHS = 30
 MIN_EPOCHS = 1
 PATIENCE = 5
 MIN_DELTA = 0.0001
