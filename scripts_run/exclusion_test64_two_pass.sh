@@ -1,7 +1,7 @@
 #!/bin/bash
-#SBATCH -J b0-g64-excl
-#SBATCH -o b0-g64-excl.log%j
-#SBATCH -e b0-g64-excl.err%j
+#SBATCH -J b0-g64-excl-2pass
+#SBATCH -o b0-g64-excl-2pass.log%j
+#SBATCH -e b0-g64-excl-2pass.err%j
 #SBATCH -c 2
 #SBATCH -N 1
 #SBATCH --gres=gpu:L40:1
@@ -26,12 +26,12 @@ python -V
 python -c "import torch; print('PyTorch:', torch.__version__); print('CUDA:', torch.cuda.is_available())"
 nvidia-smi
 
-stdoutFile="b0-g64-excl.log$SLURM_JOB_ID"
-stderrFile="b0-g64-excl.err$SLURM_JOB_ID"
+stdoutFile="b0-g64-excl-2pass.log$SLURM_JOB_ID"
+stderrFile="b0-g64-excl-2pass.err$SLURM_JOB_ID"
 resultsFile="results_$SLURM_JOB_ID.txt"
 
 MODEL=efficientnet_b0
-MODEL_SHORT_NAME=en0
+MODEL_SHORT_NAME=enb0
 AGE=18
 GRID_SIZE=64
 SECOND_PASS_GRIDS=(32 16 8 4)

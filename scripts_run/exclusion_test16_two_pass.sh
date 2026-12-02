@@ -31,7 +31,7 @@ stderrFile="b0-g16-excl-2pass.err$SLURM_JOB_ID"
 resultsFile="results_$SLURM_JOB_ID.txt"
 
 MODEL=efficientnet_b0
-MODEL_SHORT_NAME=en0
+MODEL_SHORT_NAME=enb0
 AGE=18
 GRID_SIZE=16
 SECOND_PASS_GRIDS=(8 4)
