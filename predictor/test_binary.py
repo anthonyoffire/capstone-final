@@ -48,6 +48,7 @@ MODELS = [f"efficientnet_b{index}" for index in range(8)] + [
     "convnext_tiny",
 ]
 PROBABILITY_THRESHOLD = 0.5
+FACE_CROP_MARGIN = 0.10
 VAL_TUNING_THRESHOLDS = [x / 100 for x in range(40, 81, 5)]
 OUTPUT_DIR = Path("./eval_outputs_binary/s2s_move_shuffle")
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -88,7 +89,11 @@ def load_model(model_p):
     model = build_model(MODEL_NAME).to(DEVICE)
     model.load_state_dict(save_model["model_state_dict"])
     model.eval()
-    return model
+    preprocessing = {
+        "face_crop_margin": save_model.get("face_crop_margin"),
+        "stretch_face": save_model.get("stretch_face", False),
+    }
+    return model, preprocessing
 
 
 def write_tuning_markdown(report_path, checkpoint_name, csv_path, age_threshold, rows):
@@ -168,6 +173,7 @@ def eval(
     run_label: str | None = None,
     excluded_features: tuple[str, ...] = (),
     second_pass_grid: int = 1,
+    face_crop: bool = False,
 ):
     excluded_features = normalize_facial_features(excluded_features)
     if second_pass_grid > 1 and not excluded_features:
@@ -193,12 +199,30 @@ def eval(
             std=(0.229, 0.224, 0.225),
             second_pass_grid_size=second_pass_grid,
         )
+    model, preprocessing = load_model(modelp)
+    face_crop_margin = preprocessing["face_crop_margin"]
+    stretch_face = preprocessing["stretch_face"]
+    if face_crop:
+        face_crop_margin = FACE_CROP_MARGIN
+        stretch_face = False
+    if face_crop_margin is not None:
+        print(
+            f"YuNet face cropping enabled with "
+            f"{face_crop_margin:.0%} margin on each side."
+        )
+    elif stretch_face:
+        print("YuNet fork-style 320x320 face preprocessing enabled.")
+    else:
+        print("Face cropping disabled according to checkpoint metadata.")
+
     evaluation_dataset = AgeDataset(
         csv_path,
         transform=trans,
         excluded_features=excluded_features,
         image_size=IMAGE_SIZE,
         collect_feature_stats=True,
+        face_crop_margin=face_crop_margin,
+        stretch_face=stretch_face,
     )
 
     loader = DataLoader(
@@ -208,8 +232,6 @@ def eval(
         num_workers=4,
         pin_memory=False,
     )
-
-    model = load_model(modelp)
 
     actual = []
     predicted = []
@@ -397,6 +419,11 @@ if __name__ == '__main__':
         help="Model checkpoint; relative filenames resolve under MODEL_BASE_DIR.",
     )
     parser.add_argument(
+        "--face-crop",
+        action="store_true",
+        help="Override checkpoint preprocessing and crop to the largest YuNet face.",
+    )
+    parser.add_argument(
         "--output_dir",
         type=Path,
         default=OUTPUT_DIR,
@@ -481,4 +508,5 @@ if __name__ == '__main__':
         run_label=run_label,
         excluded_features=tuple(args.exclude_features),
         second_pass_grid=args.second_pass_grid,
+        face_crop=args.face_crop,
     )
