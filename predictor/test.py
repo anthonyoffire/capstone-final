@@ -19,16 +19,31 @@ from batch_transforms import BatchImageTransforms
 from evaluation_metrics import wilson_confidence_interval
 import matplotlib.pyplot as plt
 from pathlib import Path
+from face_crop import print_feature_detection_summary
 DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
 
 MIN_AGE = 5
 MAX_AGE = 70
 AGE_RANGE = MAX_AGE - MIN_AGE
+FACE_CROP_MARGIN = 0.10
 
 IMAGE_SIZE = 128
 BATCH_SIZE = 32
 GRID_SIZE = 1
 MODEL_NAME = "efficientnet_b0"
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+CSV_BASE_DIR = PROJECT_ROOT / "synthetic_csv"
+MODEL_BASE_DIR = PROJECT_ROOT / "best_models"
+
+
+def _resolve_input_path(path, base_dir):
+    path = Path(path).expanduser()
+    if path.is_absolute():
+        return path.resolve()
+    if path.parts and path.parts[0].casefold() == base_dir.name.casefold():
+        return (base_dir.parent / path).resolve()
+    return (base_dir / path).resolve()
+
 
 def get_evaluation_transforms():
     if DEVICE == "cuda":
@@ -56,12 +71,18 @@ def get_batch_evaluation_transforms():
     )
 
 
-def load_model(model_p):
+def load_model(model_p, model_name=None):
     save_model = torch.load(model_p, map_location=DEVICE)
-    model = build_model(MODEL_NAME).to(DEVICE)
+    checkpoint_model_name = model_name or save_model.get("model_name", MODEL_NAME)
+    model = build_model(checkpoint_model_name).to(DEVICE)
     model.load_state_dict(save_model["model_state_dict"])
     model.eval()
-    return model
+    preprocessing = {
+        "face_crop_margin": save_model.get("face_crop_margin"),
+        "min_age": save_model.get("min_age", MIN_AGE),
+        "max_age": save_model.get("max_age", MAX_AGE),
+    }
+    return model, preprocessing
 
 
 def write_evaluation_markdown(
@@ -146,11 +167,40 @@ def write_evaluation_markdown(
     return report_path
 
 
-def eval(csv_path, model_path, age_thresholds=(18,), output_dir="./eval_outputs"):
+def eval(
+    csv_path,
+    model_path,
+    age_thresholds=(18,),
+    output_dir="./eval_outputs",
+    face_crop=False,
+    model_name=None,
+):
     os.makedirs(output_dir, exist_ok=True)
+    model, preprocessing = load_model(model_path, model_name)
+    face_crop_margin = preprocessing["face_crop_margin"]
+    if face_crop:
+        face_crop_margin = FACE_CROP_MARGIN
+    if (preprocessing["min_age"], preprocessing["max_age"]) != (MIN_AGE, MAX_AGE):
+        raise ValueError(
+            "The checkpoint age range does not match AgeDataset's 5-70 normalization."
+        )
+    if face_crop_margin is not None:
+        print("YuNet face cropping enabled.")
+    else:
+        print("Face cropping disabled according to checkpoint metadata.")
+
     trans = get_evaluation_transforms()
     batch_transforms = get_batch_evaluation_transforms()
-    evaluation_dataset = AgeDataset(csv_path, transform=trans)
+    evaluation_dataset = AgeDataset(
+        csv_path,
+        transform=trans,
+        face_crop_margin=face_crop_margin,
+    )
+    if evaluation_dataset.face_detection_data is not None:
+        print_feature_detection_summary(
+            "Test",
+            evaluation_dataset.face_detection_data,
+        )
 
     loader = DataLoader(
         evaluation_dataset,
@@ -159,8 +209,6 @@ def eval(csv_path, model_path, age_thresholds=(18,), output_dir="./eval_outputs"
         num_workers=4,
         pin_memory=True
     )
-
-    model = load_model(model_path)
 
     errors = []
     errors_by_age = defaultdict(list)
@@ -407,7 +455,12 @@ def eval(csv_path, model_path, age_thresholds=(18,), output_dir="./eval_outputs"
     print(f"Saved: {report_path}")
 
 def singlepred(filepath, modelpath):
-    model = load_model(modelpath)
+    model, preprocessing = load_model(modelpath)
+    if preprocessing["face_crop_margin"] is not None:
+        raise ValueError(
+            "singlepred cannot reproduce face cropping without face metadata; "
+            "evaluate through a CSV containing the precomputed face data."
+        )
     pred_img = Image.open(filepath).convert('RGB')
     pred_img = get_evaluation_transforms()(pred_img).unsqueeze(0).to(DEVICE)
     batch_transforms = get_batch_evaluation_transforms()
@@ -424,37 +477,57 @@ def singlepred(filepath, modelpath):
 
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description="Run testing on a shuffled image set.")
+    parser = argparse.ArgumentParser(
+        description="Evaluate an age-regression model from a labeled image CSV."
+    )
     parser.add_argument(
         "-g", "--grid_size",
         type=validate_grid_size,
-        default=1, # No scramble
+        default=GRID_SIZE,
         help="Grid size (e.g., 4 creates a 4x4 grid). Must be a power of 2 <= 128, > 0"
     )
     parser.add_argument(
         "--test_csv",
-        default="./synthetic_csv/serenity8020_val.csv",
+        type=Path,
+        default=Path("test_all.csv"),
         help="CSV file for the evaluation dataset.",
     )
     parser.add_argument(
         "--model_path",
-        default="./best_models/efficientnet_b0_serenity8020_train_g1.pth",
+        type=Path,
+        default=Path(
+            "best_models/enb0_train_cn18_g1_face.pth"
+        ),
         help="Model checkpoint to evaluate.",
     )
     parser.add_argument(
         "--model_name",
-        default=MODEL_NAME,
-        help="Torchvision model architecture used by the checkpoint.",
+        default=None,
+        help="Override the model architecture stored in the checkpoint.",
+    )
+    parser.add_argument(
+        "--face-crop",
+        action="store_true",
+        help="Override checkpoint preprocessing to use YuNet face cropping.",
     )
     args = parser.parse_args()
     GRID_SIZE = args.grid_size
-    MODEL_NAME = args.model_name
-    checkpoint_title = Path(args.model_path).stem
-    test_name = Path(args.test_csv).stem
-    output_dir = f"./eval_outputs_{checkpoint_title}_{test_name}_g{GRID_SIZE}"
+    csv_path = _resolve_input_path(args.test_csv, CSV_BASE_DIR)
+    model_path = _resolve_input_path(args.model_path, MODEL_BASE_DIR)
+    if not csv_path.is_file():
+        raise FileNotFoundError(f"Evaluation CSV not found: {csv_path}")
+    if not model_path.is_file():
+        raise FileNotFoundError(f"Checkpoint not found: {model_path}")
+    checkpoint_title = model_path.stem
+    test_name = csv_path.stem
+    output_dir = PROJECT_ROOT / (
+        f"eval_outputs_{checkpoint_title}_{test_name}_g{GRID_SIZE}"
+    )
     eval(
-        args.test_csv,
-        args.model_path,
+        csv_path,
+        model_path,
         age_thresholds=(13, 15, 18, 21),
         output_dir=output_dir,
+        face_crop=args.face_crop,
+        model_name=args.model_name,
     )

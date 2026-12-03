@@ -91,7 +91,6 @@ def load_model(model_p):
     model.eval()
     preprocessing = {
         "face_crop_margin": save_model.get("face_crop_margin"),
-        "stretch_face": save_model.get("stretch_face", False),
     }
     return model, preprocessing
 
@@ -201,17 +200,10 @@ def eval(
         )
     model, preprocessing = load_model(modelp)
     face_crop_margin = preprocessing["face_crop_margin"]
-    stretch_face = preprocessing["stretch_face"]
     if face_crop:
         face_crop_margin = FACE_CROP_MARGIN
-        stretch_face = False
     if face_crop_margin is not None:
-        print(
-            f"YuNet face cropping enabled with "
-            f"{face_crop_margin:.0%} margin on each side."
-        )
-    elif stretch_face:
-        print("YuNet fork-style 320x320 face preprocessing enabled.")
+        print("YuNet face cropping enabled.")
     else:
         print("Face cropping disabled according to checkpoint metadata.")
 
@@ -222,7 +214,6 @@ def eval(
         image_size=IMAGE_SIZE,
         collect_feature_stats=True,
         face_crop_margin=face_crop_margin,
-        stretch_face=stretch_face,
     )
 
     loader = DataLoader(

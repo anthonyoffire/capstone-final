@@ -98,22 +98,14 @@ def main(
     training_csv: Path,
     validation_csv: Path,
     face_crop: bool = False,
-    face_margin: float = FACE_CROP_MARGIN,
-    stretch_face: bool = False,
     exclude_features: tuple[str, ...] = (),
     second_pass_grid: int = 1,
 ):
-    if not 0.0 <= face_margin <= 0.5:
-        raise ValueError("Face margin must be between 0 and 0.5.")
     exclude_features = normalize_facial_features(exclude_features)
     if second_pass_grid > 1 and not exclude_features:
         raise ValueError(
             "--second-pass-grid requires --exclude-features to select "
             "which feature tiles to shuffle."
-        )
-    if stretch_face and not (face_crop or exclude_features):
-        raise ValueError(
-            "--stretch-face requires --face-crop or --exclude-features."
         )
     training_csv = CSV_BASE_DIR / training_csv
     validation_csv = CSV_BASE_DIR / validation_csv
@@ -146,15 +138,9 @@ def main(
         train_transform = get_training_transforms()
         val_transform = get_validation_transforms()
 
-    face_crop_margin = face_margin if face_crop else None
+    face_crop_margin = FACE_CROP_MARGIN if face_crop else None
     if face_crop:
-        if stretch_face:
-            print("YuNet face processing enabled with fork-style 320x320 stretching.")
-        else:
-            print(
-                f"YuNet face cropping enabled with "
-                f"{face_margin:.0%} margin on each side."
-            )
+        print("YuNet face cropping enabled.")
     if exclude_features:
         print(
             "Shuffle-protected features: "
@@ -167,7 +153,6 @@ def main(
         training_csv,
         transform=train_transform,
         face_crop_margin=face_crop_margin,
-        stretch_face=stretch_face,
         excluded_features=exclude_features,
         image_size=IMAGE_SIZE,
         collect_feature_stats=True,
@@ -176,7 +161,6 @@ def main(
         validation_csv,
         transform=val_transform,
         face_crop_margin=face_crop_margin,
-        stretch_face=stretch_face,
         excluded_features=exclude_features,
         image_size=IMAGE_SIZE,
         collect_feature_stats=True,
@@ -208,11 +192,7 @@ def main(
 
     train_source_name = Path(training_csv).stem
     short_name = M_SHORT_NAMES[MODEL_NAME]
-    face_suffix = ""
-    if stretch_face:
-        face_suffix = "_stretchface"
-    elif face_crop:
-        face_suffix = f"_face{face_margin * 100:g}pct"
+    face_suffix = "_face" if face_crop else ""
     exclude_suffix = (
         "_exclude" + "-".join(exclude_features)
         if exclude_features
@@ -310,7 +290,6 @@ def main(
                     "image_size": IMAGE_SIZE,
                     "num_channels": num_channels,
                     "face_crop_margin": face_crop_margin,
-                    "stretch_face": stretch_face,
                     "shuffle_excluded_features": list(exclude_features),
                     "second_pass_grid_size": second_pass_grid,
                 },
@@ -401,20 +380,6 @@ if __name__ == '__main__':
         help="Enable YuNet face preprocessing; by default crop the largest detected face.",
     )
     parser.add_argument(
-        "--face-margin",
-        type=float,
-        default=FACE_CROP_MARGIN,
-        help="Margin added on each side of the face box (0..0.5; default: 0.10).",
-    )
-    parser.add_argument(
-        "--stretch-face",
-        action="store_true",
-        help=(
-            "Use the fork-style 320x320 stretched full image and first YuNet "
-            "detection instead of the native-size largest-face crop."
-        ),
-    )
-    parser.add_argument(
         "--exclude-features",
         nargs="+",
         choices=FACIAL_FEATURE_CHOICES,
@@ -429,10 +394,6 @@ if __name__ == '__main__':
         ),
     )
     args = parser.parse_args()
-    if not 0.0 <= args.face_margin <= 0.5:
-        parser.error("--face-margin must be between 0 and 0.5.")
-    if args.stretch_face and not (args.face_crop or args.exclude_features):
-        parser.error("--stretch-face requires --face-crop or --exclude-features.")
     if args.second_pass_grid > 1 and not args.exclude_features:
         parser.error("--second-pass-grid requires --exclude-features.")
     GRID_SIZE = args.grid_size
@@ -444,8 +405,6 @@ if __name__ == '__main__':
         training_csv=args.training_csv,
         validation_csv=args.validation_csv,
         face_crop=args.face_crop,
-        face_margin=args.face_margin,
-        stretch_face=args.stretch_face,
         exclude_features=tuple(args.exclude_features),
         second_pass_grid=args.second_pass_grid,
     )

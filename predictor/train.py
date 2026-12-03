@@ -6,12 +6,13 @@ warnings.filterwarnings("ignore", message=".*pynvml package is deprecated.*")
 
 import os
 import traceback
-import pandas as pd
+from multiprocessing.spawn import freeze_support
+from pathlib import Path
+
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 from torchvision import transforms
-from sklearn.model_selection import train_test_split
 from tqdm import tqdm
 import argparse
 
@@ -34,13 +35,12 @@ AGE_RANGE = MAX_AGE - MIN_AGE
 NUM_WORKERS = 4
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 PIN_MEMORY = True
-LOAD_CHECKPOINT_IF_EXISTS = True
-
-CSV_DIR = "./synthetic_csv/"
-SAVE_DIR = "best_models/"
-TRAIN_CSV = ""
-VAL_CSV = ""
-SAVE_PATH = ""
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+CSV_DIR = PROJECT_ROOT / "synthetic_csv"
+SAVE_DIR = PROJECT_ROOT / "best_models"
+TRAIN_CSV = CSV_DIR / "train_cn18.csv"
+VAL_CSV = CSV_DIR / "val_cn18.csv"
+SAVE_PATH = None
 GRID_SIZE = 1
 
 MODEL = "efficientnet_b0"
@@ -56,6 +56,28 @@ MODELS = [
     # "convnext_tiny",
     "efficientnet_b0"
 ]
+FACE_CROP_MARGIN = 0.10
+M_SHORT_NAMES = {
+    model_name: f"en{model_name.rsplit('_', 1)[-1]}"
+    for model_name in MODELS
+    if model_name.startswith("efficientnet")
+}
+M_SHORT_NAMES.update({
+    "resnet50": "rn50",
+    "densenet121": "dn121",
+    "convnext_tiny": "cnt",
+})
+
+
+def _resolve_input_path(path, base_dir):
+    path = Path(path).expanduser()
+    if path.is_absolute():
+        return path.resolve()
+    if path.parts and path.parts[0].casefold() == base_dir.name.casefold():
+        return (base_dir.parent / path).resolve()
+    return (base_dir / path).resolve()
+
+
 def get_training_transforms():
     return transforms.Compose([
         transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
@@ -85,8 +107,12 @@ def get_gpu_input_transforms():
     ])
 
 
-def run():
+def run(face_crop=False, resume_existing=False):
     print("Device:", DEVICE)
+    if face_crop:
+        print("YuNet face cropping enabled.")
+    else:
+        print("Face cropping disabled.")
 
     batch_transforms = None
     if DEVICE == "cuda":
@@ -103,8 +129,17 @@ def run():
         train_tf = get_training_transforms()
         validation_tf = get_validation_transforms()
 
-    train_ds = AgeDataset(TRAIN_CSV, transform=train_tf)
-    validation_ds = AgeDataset(VAL_CSV, transform=validation_tf)
+    face_crop_margin = FACE_CROP_MARGIN if face_crop else None
+    train_ds = AgeDataset(
+        TRAIN_CSV,
+        transform=train_tf,
+        face_crop_margin=face_crop_margin,
+    )
+    validation_ds = AgeDataset(
+        VAL_CSV,
+        transform=validation_tf,
+        face_crop_margin=face_crop_margin,
+    )
 
     train_loader = DataLoader(
         train_ds, batch_size=BATCH_SIZE, shuffle=True,
@@ -118,10 +153,19 @@ def run():
     for model_name in MODELS:
         try:
             model = build_model(model_name).to(DEVICE)
-            SAVE_PATH = SAVE_DIR + f"{model_name}_{os.path.basename(TRAIN_CSV).removesuffix('.csv')}_g{GRID_SIZE}.pth"
-            if LOAD_CHECKPOINT_IF_EXISTS:
+            short_name = M_SHORT_NAMES[model_name]
+            face_suffix = "_face" if face_crop else ""
+            SAVE_PATH = SAVE_DIR / (
+                f"{short_name}_{TRAIN_CSV.stem}_g{GRID_SIZE}{face_suffix}.pth"
+            )
+            if resume_existing:
                 if os.path.isfile(SAVE_PATH):
                     checkpoint = torch.load(SAVE_PATH, map_location=DEVICE)
+                    if checkpoint.get("face_crop_margin") != face_crop_margin:
+                        raise ValueError(
+                            f"Checkpoint preprocessing does not match this run: "
+                            f"{SAVE_PATH}"
+                        )
                     model.load_state_dict(checkpoint["model_state_dict"])
                     print(f"Loaded checkpoint weights from {SAVE_PATH}")
                 else:
@@ -199,15 +243,18 @@ def run():
 
                 scheduler.step()
 
-                if val_loss < best_val_loss - MIN_DELTA and val_loss < .153:
+                if val_loss < best_val_loss - MIN_DELTA:
                     best_val_loss = val_loss
                     epochs_without_improvement = 0
                     os.makedirs(SAVE_DIR, exist_ok=True)
                     torch.save({
+                        "model_name": model_name,
                         "model_state_dict": model.state_dict(),
                         "image_size": IMAGE_SIZE,
                         "max_age": MAX_AGE,
                         "min_age": MIN_AGE,
+                        "grid_size": GRID_SIZE,
+                        "face_crop_margin": face_crop_margin,
                     }, SAVE_PATH)
                     print(f"Saved new best checkpoint -> {SAVE_PATH} (Val Loss: {val_loss:.4f})")
                 else:
@@ -219,33 +266,58 @@ def run():
         except Exception as e:
             print(f"Error training {model_name}: {e}")
             traceback.print_exc()
-            continue
+            raise
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Shuffle images in a directory using a square grid.")
+    parser = argparse.ArgumentParser(
+        description="Train an age-regression model from labeled image CSVs."
+    )
     parser.add_argument(
         "-g", "--grid_size",
         type=validate_grid_size,
-        default=128, # No scramble
+        default=GRID_SIZE,
         help="Grid size (e.g., 4 creates a 4x4 grid). Must be a power of 2 <= 128, > 0"
     )
     parser.add_argument(
         "-t", "--training_csv",
-        required=False,
-        type=str,
-        default="serenity8020_train.csv",
-        help="Csv file for train dataset"
+        type=Path,
+        default=Path("train_cn18.csv"),
+        help="Training CSV; relative paths resolve under synthetic_csv/.",
     )
     parser.add_argument(
         "-v", "--validation_csv",
-        required=False,
-        type=str,
-        default="serenity8020_val.csv",
-        help="Csv file for validation dataset"
+        type=Path,
+        default=Path("val_cn18.csv"),
+        help="Validation CSV; relative paths resolve under synthetic_csv/.",
+    )
+    parser.add_argument(
+        "--checkpoint-dir",
+        type=Path,
+        default=SAVE_DIR,
+        help="Directory for regression checkpoints.",
+    )
+    parser.add_argument(
+        "--face-crop",
+        action="store_true",
+        help="Crop to the largest YuNet-detected face; CSVs must include face metadata.",
+    )
+    parser.add_argument(
+        "--resume-existing",
+        action="store_true",
+        help="Initialize from an existing checkpoint with the same run settings.",
     )
     args = parser.parse_args()
     GRID_SIZE = args.grid_size
-    TRAIN_CSV = CSV_DIR + args.training_csv
-    VAL_CSV = CSV_DIR + args.validation_csv
-    SAVE_PATH = SAVE_DIR + MODEL + "_" + args.training_csv.removesuffix(".csv") + f"_g{GRID_SIZE}.pth"
-    run()
+    TRAIN_CSV = _resolve_input_path(args.training_csv, CSV_DIR)
+    VAL_CSV = _resolve_input_path(args.validation_csv, CSV_DIR)
+    SAVE_DIR = args.checkpoint_dir.expanduser()
+    if not SAVE_DIR.is_absolute():
+        SAVE_DIR = (PROJECT_ROOT / SAVE_DIR).resolve()
+    for csv_path in (TRAIN_CSV, VAL_CSV):
+        if not csv_path.is_file():
+            raise FileNotFoundError(f"CSV not found: {csv_path}")
+    freeze_support()
+    run(
+        face_crop=args.face_crop,
+        resume_existing=args.resume_existing,
+    )
