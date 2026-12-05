@@ -173,6 +173,7 @@ def eval(
     excluded_features: tuple[str, ...] = (),
     second_pass_grid: int = 1,
     face_crop: bool = False,
+    disable_tqdm: bool = False,
 ):
     excluded_features = normalize_facial_features(excluded_features)
     if second_pass_grid > 1 and not excluded_features:
@@ -229,7 +230,7 @@ def eval(
 
     # Run inference.
     with torch.no_grad():
-        for batch in tqdm(loader, desc="evaluating"):
+        for batch in tqdm(loader, desc="evaluating", disable=disable_tqdm):
             if excluded_features:
                 images, ages, _, protected_pixel_masks = batch
             else:
@@ -415,6 +416,11 @@ if __name__ == '__main__':
         help="Override checkpoint preprocessing and crop to the largest YuNet face.",
     )
     parser.add_argument(
+        "--disable-tqdm",
+        action="store_true",
+        help="Disable the evaluation progress bar.",
+    )
+    parser.add_argument(
         "--output_dir",
         type=Path,
         default=OUTPUT_DIR,
@@ -500,4 +506,5 @@ if __name__ == '__main__':
         excluded_features=tuple(args.exclude_features),
         second_pass_grid=args.second_pass_grid,
         face_crop=args.face_crop,
+        disable_tqdm=args.disable_tqdm,
     )

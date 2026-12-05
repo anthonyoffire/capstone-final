@@ -1,0 +1,115 @@
+#!/bin/bash
+#SBATCH -J b0-g64-excl
+#SBATCH -o b0-g64-excl.log%j
+#SBATCH -e b0-g64-excl.err%j
+#SBATCH -c 2
+#SBATCH -N 1
+#SBATCH --gres=gpu:L40:1
+#SBATCH -p gpu
+#SBATCH -t 10:00:00
+
+set -eo pipefail
+
+ROOT_DIR="."
+
+
+echo "Date        = $(date)"
+echo "Hostname    = $(hostname -s)"
+echo "Working Dir = $(pwd)"
+echo "Job ID      = ${SLURM_JOB_ID:-local}"
+
+source ~/.bashrc
+mamba activate cap
+export PYTHONPATH=$PWD:$PYTHONPATH
+
+python -V
+python -c "import torch; print('PyTorch:', torch.__version__); print('CUDA:', torch.cuda.is_available())"
+nvidia-smi
+
+stdoutFile="b0-g64-excl.log$SLURM_JOB_ID"
+stderrFile="b0-g64-excl.err$SLURM_JOB_ID"
+resultsFile="results_$SLURM_JOB_ID.txt"
+
+MODEL=efficientnet_b0
+MODEL_SHORT_NAME=enb0
+AGE=18
+GRID_SIZE=64
+TRAIN_CSV=train_cn18.csv
+VALIDATION_CSV=val_cn18.csv
+TEST_CSV=synthetic_csv/test_all.csv
+CHECKPOINT_DIR=best_models_bin/static_shuffle_exclude
+OUTPUT_DIR=eval_outputs_binary/static_shuffle_exclude
+
+for required_file in \
+    predictor/train_binary.py \
+    predictor/test_binary.py \
+    "synthetic_csv/$TRAIN_CSV" \
+    "synthetic_csv/$VALIDATION_CSV" \
+    "$TEST_CSV"
+do
+    if [[ ! -f "$required_file" ]]; then
+        echo "ERROR: Required file not found: $required_file" >&2
+        exit 1
+    fi
+done
+
+mkdir -p "$CHECKPOINT_DIR" "$OUTPUT_DIR"
+
+# Codes: re=right_eye, n=nose, m=mouth, f=forehead, c=cheek.
+# left_eye is intentionally omitted.
+FEATURES=(re n m f c)
+FEATURE_NAMES=(right_eye nose mouth forehead cheek)
+COMBINATION_COUNT=$((1 << ${#FEATURES[@]}))
+
+for ((mask = 0; mask < COMBINATION_COUNT; mask++)); do
+    selected_codes=()
+    selected_features=()
+    for ((bit = 0; bit < ${#FEATURES[@]}; bit++)); do
+        if ((mask & (1 << bit))); then
+            selected_codes+=("${FEATURES[bit]}")
+            selected_features+=("${FEATURE_NAMES[bit]}")
+        fi
+    done
+
+    exclude_args=()
+    checkpoint_suffix=""
+    if ((${#selected_features[@]} > 0)); then
+        exclude_args=(--exclude-features "${selected_codes[@]}")
+        joined_features=$(IFS=-; echo "${selected_features[*]}")
+        checkpoint_suffix="_exclude${joined_features}"
+    fi
+
+    checkpoint="$CHECKPOINT_DIR/${MODEL_SHORT_NAME}_train_cn18_g${GRID_SIZE}${checkpoint_suffix}.pt"
+    echo
+    echo "[$((mask + 1))/$COMBINATION_COUNT] Features excluded: ${selected_codes[*]:-none}"
+    echo "Training $MODEL at g$GRID_SIZE with a static shuffle seed..."
+    python predictor/train_binary.py \
+        -g "$GRID_SIZE" \
+        -t "$TRAIN_CSV" \
+        -v "$VALIDATION_CSV" \
+        --checkpoint_dir "$CHECKPOINT_DIR" \
+        --model "$MODEL" \
+        --no-increment-shuffle-seed \
+        "${exclude_args[@]}"
+
+    if [[ ! -f "$checkpoint" ]]; then
+        echo "ERROR: Expected checkpoint not found: $checkpoint" >&2
+        exit 1
+    fi
+
+    echo "Testing checkpoint: $checkpoint"
+    python predictor/test_binary.py \
+        -g "$GRID_SIZE" \
+        --age "$AGE" \
+        --model "$MODEL" \
+        --checkpoint "$checkpoint" \
+        --test_csv "$TEST_CSV" \
+        --output_dir "$OUTPUT_DIR" \
+        "${exclude_args[@]}"
+done
+
+echo
+echo "Completed all $COMBINATION_COUNT g$GRID_SIZE train-and-test combinations."
+
+awk 1 "$stdoutFile" "$stderrFile" > "$resultsFile"
+rm -f "$stdoutFile" "$stderrFile"

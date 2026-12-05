@@ -43,7 +43,7 @@ NUM_EPOCHS = 30
 MIN_EPOCHS = 1
 PATIENCE = 5
 MIN_DELTA = 0.0001
-NUM_WORKERS = 4
+NUM_WORKERS = 2
 PIN_MEMORY = True
 CHECKPOINT_DIR = Path("./best_models_bin/")
 CSV_BASE_DIR = Path("./synthetic_csv")
@@ -100,6 +100,7 @@ def main(
     face_crop: bool = False,
     exclude_features: tuple[str, ...] = (),
     second_pass_grid: int = 1,
+    disable_tqdm: bool = False,
 ):
     exclude_features = normalize_facial_features(exclude_features)
     if second_pass_grid > 1 and not exclude_features:
@@ -217,6 +218,7 @@ def main(
             total=len(train_dataset),
             desc=f"Epoch {epoch + 1}/{NUM_EPOCHS} train",
             unit="img",
+            disable=disable_tqdm,
         ) as pbar:
             for batch in train_loader:
                 if exclude_features:
@@ -253,6 +255,7 @@ def main(
             total=len(validation_dataset),
             desc=f"Epoch {epoch + 1}/{NUM_EPOCHS} val",
             unit="img",
+            disable=disable_tqdm,
         ) as pbar:
             with torch.no_grad():
                 for batch in val_loader:
@@ -375,6 +378,11 @@ if __name__ == '__main__':
         help="Use a different shuffle seed for each image (default: enabled).",
     )
     parser.add_argument(
+        "--disable-tqdm",
+        action="store_true",
+        help="Disable training and validation progress bars.",
+    )
+    parser.add_argument(
         "--face-crop",
         action="store_true",
         help="Enable YuNet face preprocessing; by default crop the largest detected face.",
@@ -407,4 +415,5 @@ if __name__ == '__main__':
         face_crop=args.face_crop,
         exclude_features=tuple(args.exclude_features),
         second_pass_grid=args.second_pass_grid,
+        disable_tqdm=args.disable_tqdm,
     )
