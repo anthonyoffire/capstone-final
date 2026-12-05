@@ -17,6 +17,7 @@ echo "Job ID      = ${SLURM_JOB_ID:-local}"
 
 source ~/.bashrc
 mamba activate cap
+export MPLBACKEND=Agg
 export PYTHONPATH=$PWD:$PYTHONPATH
 
 python -V
